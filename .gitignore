@@ -1,0 +1,5 @@
+# local runtime artifacts
+chat.dat
+players.dat
+log
+server_crash

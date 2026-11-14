@@ -127,6 +127,15 @@ local t = {
 			incite_rebellion = 25,
 		},
 
+        -- AI operation chance per turn and relative weights among available operations.
+        ai_operation_chance = 1 / 6,
+        ai_operation_weights = {
+            scout_troops = 40,
+            sabotage_building = 30,
+            steal_technology = 25,
+            incite_rebellion = 5,
+        },
+
 		-- AI counter-intelligence budgeting.
 		ai_counter_intelligence_peace = 0.05,
 		ai_counter_intelligence_threat = 0.2,

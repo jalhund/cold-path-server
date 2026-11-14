@@ -97,7 +97,7 @@ end
 function M.rebellion_possible(target)
 	return get_num_of_provinces(target) > 10
 		and ideology.available_revolt(target)
-		and count_elements_in_table(game_data.lands) < 60
+		and count_elements_in_table(game_data.lands) < 70
 end
 
 ----------------------------------------------------------------------
@@ -254,7 +254,8 @@ local function store_scouting(organizer, target_province)
 	end
 	game_data.espionage_scouted = game_data.espionage_scouted or {}
 	game_data.espionage_scouted[organizer] = game_data.espionage_scouted[organizer] or {}
-	game_data.espionage_scouted[organizer][target_province] = snapshot
+    -- Province IDs in custom maps are numbers; JSON object keys must be strings.
+    game_data.espionage_scouted[organizer][tostring(target_province)] = snapshot
 	return snapshot
 end
 

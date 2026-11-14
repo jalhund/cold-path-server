@@ -14,8 +14,6 @@ local M = {}
 local espionage = require "core.espionage"
 local core = require "core.core"
 
--- How often a country that *can* run an operation actually does so in a turn.
-local OPERATE_CHANCE = 0.5
 -- Money buffer required before the AI sinks 100k into an agency, so building one
 -- never bankrupts it.
 local AGENCY_MONEY_BUFFER = 1.5
@@ -77,9 +75,6 @@ function M.maybe_build_agency(land)
 	core.build(land, province, "intelligence_agency")
 end
 
--- Most expensive operation first: the AI prefers high-impact ops it can afford.
-local OP_PRIORITY = { "incite_rebellion", "steal_technology", "sabotage_building", "scout_troops" }
-
 -- Runs at most one operation against a random enemy province this turn.
 function M.maybe_operate(land)
 	if not espionage.is_active() then return end
@@ -87,7 +82,7 @@ function M.maybe_operate(land)
 	local cfg = game_values.espionage
 	local intel = espionage.get_intelligence(land)
 	if intel < cfg.op_cost.scout_troops then return end
-	if lume.random() > OPERATE_CHANCE then return end
+    if lume.random() >= cfg.ai_operation_chance then return end
 
 	local enemies = {}
 	for _, e in pairs(game_data.lands[land].enemies) do
@@ -107,12 +102,15 @@ function M.maybe_operate(land)
 	if #provinces == 0 then return end
 	local province = lume.randomchoice(provinces)
 
-	for _, op in ipairs(OP_PRIORITY) do
-		if intel >= cfg.op_cost[op] and espionage.availability(land, province, op).ok then
-			core.espionage(land, op, province)
-			return
-		end
-	end
+    local operations = {}
+    for op, weight in pairs(cfg.ai_operation_weights) do
+        if intel >= cfg.op_cost[op] and espionage.availability(land, province, op).ok then
+            operations[op] = weight
+        end
+    end
+    if next(operations) then
+        core.espionage(land, lume.weightedchoice(operations), province)
+    end
 end
 
 return M

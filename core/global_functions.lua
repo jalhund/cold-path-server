@@ -333,7 +333,7 @@ function get_buildings_data(land)
 	return t
 end
 
-function available_building(land, province, id)
+function available_building(land, province, id, ignore_local_purchase)
 	local building_data = get_building_data(id)
 	local n_lvl = game_data.provinces[province].b[id] and game_data.provinces[province].b[id] + 1 or 1
 	local lvl = ""
@@ -354,7 +354,8 @@ function available_building(land, province, id)
 		if not game_data.espionage_enabled then
 			return false, lang("reason_espionage_disabled", "espionage")
 		end
-		if not (check_espionage_donate and check_espionage_donate()) then
+        -- A server checks world rules; its local purchase is not the guest's entitlement.
+        if not ignore_local_purchase and not (check_espionage_donate and check_espionage_donate()) then
 			return false, lang("reason_locked", "espionage")
 		end
 		if id == "intelligence_agency" then
@@ -385,7 +386,8 @@ function available_building(land, province, id)
 		return false, lang("buildings_limit", "chat_messages")
 	elseif game_data.lands[land].money < get_building_cost(land, id, game_data.provinces[province].b[id]) then
 		return false, lang("no_money", "chat_messages")
-	elseif not is_technocracy_building and not lume.match(game_data.lands[land].bonuses, function(x) return x[1] == "building_"..id..lvl end) then
+	elseif not is_technocracy_building and not is_espionage_building and
+			not lume.match(game_data.lands[land].bonuses, function(x) return x[1] == "building_"..id..lvl end) then
 		return false, lang("no_technology", "chat_messages")
 	else
 		return true
@@ -612,11 +614,11 @@ function get_land_points(land)
 	local p = 0
 	for k, v in pairs(game_data.provinces) do
 		-- pprint(land, k, v)
-		if v.o == land then
-			p = p + #v.b * 10
-			p = p + v.p / 1000
+		if v.o == land and not v.water then
+			p = p + #(v.b or {}) * 10
+			p = p + (v.p or 0) / 1000
 		end
-		for key, val in pairs(v.a) do
+		for key, val in pairs(v.a or {}) do
 			if key == land then
 				p = p + val/100
 			end

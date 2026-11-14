@@ -107,7 +107,7 @@ local function dictAddB(str, dict, a, b)
     return dict, a, b
 end
 
-local function decompress(input)
+local function decompress(input, max_output_bytes)
     if type(input) ~= "string" then
         return nil, "string expected, got "..type(input)
     end
@@ -118,6 +118,9 @@ local function decompress(input)
 
     local control = sub(input, 1, 1)
     if control == "u" then
+        if max_output_bytes and #input - 1 > max_output_bytes then
+            return nil, "decompressed size limit exceeded"
+        end
         return sub(input, 2)
     elseif control ~= "c" then
         return nil, "invalid input - not a compressed string"
@@ -125,7 +128,7 @@ local function decompress(input)
     input = sub(input, 2)
     local len = #input
 
-    if len < 2 then
+    if len < 2 or len % 2 ~= 0 then
         return nil, "invalid input - not a compressed string"
     end
 
@@ -136,6 +139,13 @@ local function decompress(input)
     local n = 1
     local last = sub(input, 1, 2)
     result[n] = basedictdecompress[last] or dict[last]
+    if not result[n] then
+        return nil, "invalid first code"
+    end
+    local output_bytes = #result[n]
+    if max_output_bytes and output_bytes > max_output_bytes then
+        return nil, "decompressed size limit exceeded"
+    end
     n = n+1
     for i = 3, len, 2 do
         local code = sub(input, i, i+1)
@@ -144,6 +154,11 @@ local function decompress(input)
             return nil, "could not find last from dict. Invalid input?"
         end
         local toAdd = basedictdecompress[code] or dict[code]
+        local nextStr = toAdd or (lastStr..sub(lastStr, 1, 1))
+        output_bytes = output_bytes + #nextStr
+        if max_output_bytes and output_bytes > max_output_bytes then
+            return nil, "decompressed size limit exceeded"
+        end
         if toAdd then
             result[n] = toAdd
             n = n+1

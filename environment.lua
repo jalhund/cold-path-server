@@ -23,8 +23,7 @@ local logger = require "scripts.utils.logger"
 log = logger.log
 
 function sleep(n)  -- seconds
-  local t0 = socket.gettime()
-  while socket.gettime() - t0 <= n do end
+  socket.sleep(n)
 end
 
 function to_json_without_break(t)

@@ -6,15 +6,24 @@ local M = {}
 local server_state = "starting"
 local host_is_observer = false
 
-local json = require "scripts.utils.json"
 local lualzw = require "scripts.utils.lualzw"
 local base64 = require "scripts.utils.base64"
 local core = require "core.core"
 local ai = require "core.ai.ai"
 local ac = require "core.server.anticheat"
+local network_guard = require "core.server.network_guard"
+local limits = require "defnet.limits"
 
 local timer_module = require "core.timer"
 local timer_instance
+local pending_turn_timer
+
+local function cancel_pending_turn()
+    if pending_turn_timer then
+        timer.cancel(pending_turn_timer)
+        pending_turn_timer = nil
+    end
+end
 
 local server_settings = require "server_settings"
 local custom_map_storage = require "scripts.custom_map_storage"
@@ -164,15 +173,12 @@ local function splitByChunk(text, chunkSize)
     return s
 end
 
-local clients_game_data = {}
 
 local function send_game_data(client, draw)
-	local part_size = 768
+    local part_size = limits.world_part_bytes
 
 	local origin_game_data = deepcopy(game_data)
 	origin_game_data.player_land = clients_data[client].civilization
-
-	clients_game_data[client] = {}
 
 	-- Remove extra data
 	for k, v in pairs(origin_game_data.lands) do
@@ -201,11 +207,15 @@ local function send_game_data(client, draw)
 
 	-- analyze_table(origin_game_data.lands.Russia)
 
-	local json_data = to_json(origin_game_data)
+    local json_data = to_json(origin_game_data)
+    if #json_data > limits.decoded_bytes then
+        kick(client, "World transfer limit exceeded")
+        return false
+    end
 
 	print("Json size:", #json_data)
 
-	json_data = lualzw.compress(to_json(origin_game_data))
+	json_data = lualzw.compress(json_data)
 
 	print("Compress json size:", #json_data)
 
@@ -213,7 +223,11 @@ local function send_game_data(client, draw)
 
 	print("Compress base64 json:", #json_data)
 
-	local st = splitByChunk(json_data, part_size)
+    if #json_data > limits.world_bytes then
+        kick(client, "World transfer limit exceeded")
+        return false
+    end
+    local st = splitByChunk(json_data, part_size)
 	local n = #st
 
 	-- For debug
@@ -229,9 +243,9 @@ local function send_game_data(client, draw)
 			draw = draw
 		}
 	}
-	tcp_server.send(to_json(t), client)
+    if not tcp_server.send(to_json(t), client) then return false end
 
-	for i, v in ipairs(st) do
+    for i, v in ipairs(st) do
 		 --print("Chunk size is: ", #v, #to_json({type = "game_data",data = v}))
 		local t = {
 			type = "game_data",
@@ -239,10 +253,10 @@ local function send_game_data(client, draw)
 		}
 		-- print("data size send is:", #to_json(t))
 		-- analyze_table(t.data)
-		table.insert(clients_game_data[client], t)
-		tcp_server.send(to_json(t), client)
-	end
-	-- stat.results("send_game_data")
+        if not tcp_server.send(to_json(t), client) then return false end
+    end
+    return true
+    -- stat.results("send_game_data")
 	-- stat.remove_state("send_game_data")
 end
 
@@ -251,7 +265,7 @@ local function get_custom_map_package_path()
 		return custom_map_path
 	end
 	if HOST_IS_PLAYER then
-		return custom_map_storage.find_exported_map_path() or custom_map_storage.get_default_exported_map_path()
+		return custom_map_storage.resolve_current_map_path()
 	end
 	if type(game_data.map_name) == "string" and game_data.map_name ~= "" then
 		local by_name = "maps/" .. game_data.map_name .. ".map"
@@ -272,6 +286,7 @@ local prepared_map_files
 local custom_map_hash
 
 local function prepare_map_files()
+    prepared_map_files, custom_map_hash = nil, nil
 	local package_path = get_custom_map_package_path()
 	if not package_path then
 		print("file error: custom map package path not found")
@@ -284,17 +299,29 @@ local function prepare_map_files()
 		return
 	end
 
-	local d = lualzw.compress(package_data.bytes)
+    if #package_data.bytes > limits.decoded_bytes then
+        prepared_map_files = nil
+        return
+    end
+    local d = lualzw.compress(package_data.bytes)
 	print("map package size:", #package_data.bytes)
 	print("compressed", #d)
 
 	local luaxxhash = require "luaxxhash"
 	custom_map_hash = luaxxhash(d)
-	prepared_map_files = base64.encode(d)
-	print("base64", #prepared_map_files)
+    prepared_map_files = base64.encode(d)
+    if #prepared_map_files > limits.message_bytes - 64 then
+        prepared_map_files = nil
+        return
+    end
+    print("base64", #prepared_map_files)
 end
 
 local function send_map_data(client)
+    if not prepared_map_files then
+        kick(client, "Map transfer limit exceeded")
+        return
+    end
     print("send map data")
     
     local nt = {
@@ -358,9 +385,10 @@ local function register_player(client, client_data, ip)
 		if game_data.custom_map then
 		    print("custom map")
 		    send_map_data(client)
-		end
-		send_game_data(client, true)
-		clients_data[client].state = "in_game"
+        end
+        if not clients_data[client] then return end
+        if not send_game_data(client, true) then return end
+        clients_data[client].state = "in_game"
 		local t = {
 			type = "welcome",
 			data = {
@@ -372,8 +400,8 @@ local function register_player(client, client_data, ip)
 				skills_data = skills_data
 			}
 		}
-        tcp_server.send(to_json(t),client)
-		log("Registered player: ", clients_data[client].uuid, " ", clients_data[client].name, " ", clients_data[client].civilization)
+        if not tcp_server.send(to_json(t), client) then return end
+        log("Registered player: ", clients_data[client].uuid, " ", clients_data[client].name, " ", clients_data[client].civilization)
 		plugin.on_player_registered(client)
 		update_players_list()
 	end
@@ -386,7 +414,11 @@ local function next()
 		text = "Waiting for civilizations"})
 		msg.post("game:/map_interface", "clear_before_next")
 	end
+	local transport = tcp_server
 	local next_function = function()
+        -- A closed or replaced room must not advance the current world.
+        if tcp_server ~= transport or server_state ~= "next" then return end
+        pending_turn_timer = nil
 		tcp_server.broadcast(to_json({type = "start_next", data = {}}))
 		if HOST_IS_PLAYER then
 			save_system.save(game_data)
@@ -454,7 +486,8 @@ local function next()
 	if M.is_console() then
 		next_function()
 	else
-		timer.delay(0.01, false, next_function)
+        cancel_pending_turn()
+        pending_turn_timer = timer.delay(0.01, false, next_function)
 	end
 end
 
@@ -499,23 +532,6 @@ local function check_ready()
 	end
 end
 
-local function decode_data(data)
-	local decoded_data = {
-		data = ""
-	}
-	for i in string.gmatch(data, "[^`]+") do
-		if decoded_data.type then
-			decoded_data.data = decoded_data.data..i
-		else
-			decoded_data.type = i
-		end
-	end
-
-	decoded_data.data = json.decode(decoded_data.data)
-
-	return decoded_data
-end
-
 local function on_data(data, ip, port, client)
 	local ok, err = pcall(function()
 	local t
@@ -524,7 +540,22 @@ local function on_data(data, ip, port, client)
 	end
 		-- log("On data: ", data, " from ", ip, ":", port)
 		-- print("Decoding data:", data)
-		data = decode_data(data)
+        local peer = clients_data[client]
+        if not peer then return end
+        local now = socket.gettime()
+        peer.command_tokens = math.min(limits.command_burst,
+            peer.command_tokens + math.max(0, now - peer.command_time) * limits.commands_per_second)
+        peer.command_time = now
+        if peer.command_tokens < 1 then
+            kick(client, "Command rate limit exceeded")
+            return
+        end
+        peer.command_tokens = peer.command_tokens - 1
+        data = network_guard.decode(data)
+        if not network_guard.validate(data, peer) then
+            kick(client, "Invalid network command")
+            return
+        end
 		-- pprint("Decoded data:", data)
 		if data.type == "get_server_info" then
 			t = deepcopy(get_server_info())
@@ -538,170 +569,105 @@ local function on_data(data, ip, port, client)
 			}
 			tcp_server.send(to_json(t),client)
 		elseif data.type == "introduce" then
+			if clients_data[client] and clients_data[client].connect_time then
+				print(string.format("[MAP_PERF] server: introduce received %ds after connect (ip=%s)",
+					os.time() - clients_data[client].connect_time, tostring(ip)))
+			end
+			local t_reg = os.time()
 			register_player(client, data.data, ip)
+			print(string.format("[MAP_PERF] server: register_player+send queued in %ds", os.time() - t_reg))
 		end
 		if clients_data[client] and clients_data[client].state and clients_data[client].state == "in_game" then
-			plugin.on_data(data, ip, port, client)
+            local function apply_action(handler, ...)
+                if not ac.verify_action(data.type, ...) then return end
+                plugin.on_data(data, ip, port, client)
+                handler(...)
+            end
 			if data.type == "ready" then
+                plugin.on_data(data, ip, port, client)
 				clients_ready[client] = true
 				check_ready()
 			elseif data.type == "cmd" then
-				plugin.parse_command(data.data.cmd, client)
+                apply_action(plugin.parse_command, data.data.cmd, client)
 			elseif data.type == "in_game" then
-				plugin.on_player_joined(client)
+                apply_action(plugin.on_player_joined, client)
 			elseif data.type == "get_game_files" then
-	            send_game_files(client)
+                apply_action(send_game_files, client)
 			elseif data.type == "add_chat_message" then
-				M.add_chat_message(data.data.text, client)
+                apply_action(M.add_chat_message, data.data.text, client)
 			elseif data.type == "recruit" then
 				-- TODO: change percent to amount. Not changed yet so as not to break version compatibility
-				if not ac.verify_action("recruit", data.data.land, data.data.province,data.data.percent) then
-					return
-				end
-				M.recruit(data.data.land, data.data.province,data.data.percent)
+                apply_action(M.recruit, data.data.land, data.data.province,data.data.percent)
 			elseif data.type == "move" then
-				if not ac.verify_action("move", data.data.land, data.data.from, data.data.to, data.data.amount) then
-					return
-				end
-				M.move(data.data.land, data.data.from, data.data.to, data.data.amount)
+                apply_action(M.move, data.data.land, data.data.from, data.data.to, data.data.amount)
 			elseif data.type == "dissolve" then
-				if not ac.verify_action("dissolve", data.data.land, data.data.province,data.data.percent) then
-					return false
-				end
-				M.dissolve(data.data.land, data.data.province,data.data.percent)
+                apply_action(M.dissolve, data.data.land, data.data.province,data.data.percent)
 			elseif data.type == "shell" then
-				if not ac.verify_action("shell", data.data.land, data.data.from, data.data.to, data.data.count) then
-					return false
-				end
-				M.shell(data.data.land, data.data.from, data.data.to, data.data.count)
+                apply_action(M.shell, data.data.land, data.data.from, data.data.to, data.data.count)
 			elseif data.type == "air_attack" then
-				if not ac.verify_action("air_attack", data.data.land, data.data.from, data.data.to) then
-					return false
-				end
-				M.air_attack(data.data.land, data.data.from, data.data.to)
+                apply_action(M.air_attack, data.data.land, data.data.from, data.data.to)
 			elseif data.type == "select_technology" then
-				if not ac.verify_action("select_technology", data.data.land, data.data.technology) then
-					return false
-				end
-				M.select_technology(data.data.land, data.data.technology)
+                apply_action(M.select_technology, data.data.land, data.data.technology)
 			elseif data.type == "open_skill" then
-				if not ac.verify_action("open_skill", data.data.land, data.data.skill) then
-					return false
-				end
-				core.open_skill(data.data.land, data.data.skill)
+                apply_action(core.open_skill, data.data.land, data.data.skill)
 			elseif data.type == "set_tax" then
-				if not ac.verify_action("set_tax", data.data.land, data.data.tax) then
-					return false
-				end
-				core.set_tax(data.data.land, data.data.tax)
+                apply_action(core.set_tax, data.data.land, data.data.tax)
 			elseif data.type == "set_counter_intelligence" then
-				core.set_counter_intelligence(data.data.land, data.data.value)
+                apply_action(core.set_counter_intelligence, data.data.land, data.data.value)
 			elseif data.type == "espionage" then
-				core.espionage(data.data.land, data.data.op, data.data.target_province, data.data.chosen_building)
+                apply_action(core.espionage, data.data.land, data.data.op, data.data.target_province, data.data.chosen_building)
 			elseif data.type == "set_ideology" then
-				if not ac.verify_action("set_ideology", data.data.land, data.data.ideology) then
-					return false
-				end
-				core.set_ideology(data.data.land, data.data.ideology)
+                apply_action(core.set_ideology, data.data.land, data.data.ideology)
 			elseif data.type == "build" then
-				if not ac.verify_action("build", data.data.land,data.data.province, data.data.building_id) then
-					return false
-				end
-				core.build(data.data.land,data.data.province, data.data.building_id)
+                apply_action(core.build, data.data.land,data.data.province, data.data.building_id)
 			elseif data.type == "destroy" then
-				if not ac.verify_action("destroy", data.data.land,data.data.province, data.data.building_id) then
-					return false
-				end
-				core.destroy(data.data.land,data.data.province, data.data.building_id)
+                apply_action(core.destroy, data.data.land,data.data.province, data.data.building_id)
 			elseif data.type == "peace" then
-				if not ac.verify_action("peace", clients_data[client].civilization, data.data.to) then
-					return false
-				end
-				M.peace(clients_data[client].civilization, data.data.to)
+                apply_action(M.peace, clients_data[client].civilization, data.data.to)
 			elseif data.type == "pact" then
-				if not ac.verify_action("pact", clients_data[client].civilization, data.data.to) then
-					return false
-				end
-				M.pact(clients_data[client].civilization, data.data.to)
+                apply_action(M.pact, clients_data[client].civilization, data.data.to)
 			elseif data.type == "war" then
-				if not ac.verify_action("war", clients_data[client].civilization, data.data.to) then
-					return false
-				end
-				M.war(clients_data[client].civilization, data.data.to)
+                apply_action(M.war, clients_data[client].civilization, data.data.to)
 			elseif data.type == "alliance" then
-				if not ac.verify_action("alliance", clients_data[client].civilization, data.data.to) then
-					return false
-				end
-				M.alliance(clients_data[client].civilization, data.data.to)
+                apply_action(M.alliance, clients_data[client].civilization, data.data.to)
 			elseif data.type == "break_alliance" then
-				if not ac.verify_action("break_alliance", clients_data[client].civilization, data.data.to) then
-					return false
-				end
-				M.break_alliance(clients_data[client].civilization, data.data.to)
+                apply_action(M.break_alliance, clients_data[client].civilization, data.data.to)
 			elseif data.type == "chemical_weapon" then
-				if not ac.verify_action("chemical_weapon", data.data.land, data.data.from, data.data.to) then
-					return false
-				end
-				M.chemical_weapon(data.data.land, data.data.from, data.data.to)
+                apply_action(M.chemical_weapon, data.data.land, data.data.from, data.data.to)
 			elseif data.type == "tank" then
-				if not ac.verify_action("tank", data.data.land, data.data.from, data.data.to) then
-					return false
-				end
-				M.tank(data.data.land, data.data.from, data.data.to)
+                apply_action(M.tank, data.data.land, data.data.from, data.data.to)
 			elseif data.type == "drone" then
-				if not ac.verify_action("drone", data.data.land, data.data.from, data.data.to) then
-					return false
-				end
-				M.drone(data.data.land, data.data.from, data.data.to)
+                apply_action(M.drone, data.data.land, data.data.from, data.data.to)
 			elseif data.type == "nuclear_weapon" then
-				if not ac.verify_action("nuclear_weapon", data.data.land, data.data.province) then
-					return false
-				end
-				M.nuclear_weapon(data.data.land, data.data.province)
+                apply_action(M.nuclear_weapon, data.data.land, data.data.province)
 			elseif data.type == "vassal" then
-				if not ac.verify_action("vassal", clients_data[client].civilization, data.data.to) then
-					return false
-				end
-				M.vassal(clients_data[client].civilization, data.data.to)
+                apply_action(M.vassal, clients_data[client].civilization, data.data.to)
+            elseif data.type == "create_vassal" then
+                apply_action(M.create_vassal, data.data.land, data.data.province,
+                    data.data.name, data.data.color, client)
 			elseif data.type == "revolt" then
-				if not ac.verify_action("revolt", data.data.owner, data.data.vassal) then
-					return false
-				end
-				M.revolt(data.data.owner, data.data.vassal)
+                apply_action(M.revolt, data.data.owner, data.data.vassal)
 			elseif data.type == "independence" then
-				if not ac.verify_action("independence", data.data.owner, data.data.vassal) then
-					return false
-				end
-				M.independence(data.data.owner, data.data.vassal)
+                apply_action(M.independence, data.data.owner, data.data.vassal)
 			elseif data.type == "trade" then
-				if not ac.verify_action("trade", clients_data[client].civilization, data.data.to, data.data.from_list, data.data.to_list) then
-					return false
-				end
-				M.trade(clients_data[client].civilization, data.data.to, data.data.from_list, data.data.to_list)
+                apply_action(M.trade, clients_data[client].civilization, data.data.to, data.data.from_list, data.data.to_list)
 			elseif data.type == "urge_allies" then
-				if not ac.verify_action("urge_allies", data.data.land, data.data.enemy) then
-					return false
-				end
-				M.urge_allies(data.data.land, data.data.enemy)
+                apply_action(M.urge_allies, data.data.land, data.data.enemy)
 			elseif data.type == "support_revolt" then
-				if not ac.verify_action("support_revolt", data.data.from, data.data.to, data.data.value) then
-					return false
-				end
-				M.support_revolt(data.data.from, data.data.to, data.data.value)
+                apply_action(M.support_revolt, data.data.from, data.data.to, data.data.value)
 			elseif data.type == "accept_offer" then
-				if not ac.verify_action("accept_offer", data.data.land, data.data.offer_id) then
-					return false
-				end
-				M.accept_offer(data.data.land, data.data.offer_id)
-			elseif data.type == "change_country" then
-				M.change_country(data.data.from, data.data.to, client)
+                apply_action(M.accept_offer, data.data.land, data.data.offer_id)
 			elseif data.type == "change_country_name" then
-				M.change_country_name(data.data.land, data.data.new_name, client)
+                apply_action(M.change_country_name, data.data.land, data.data.new_name, client)
 			elseif data.type == "change_country_color" then
-				M.change_country_color(data.data.land, data.data.new_color, client)
+                apply_action(M.change_country_color, data.data.land, data.data.new_color, client)
 			elseif data.type == "change_country_banner" then
-				M.change_country_banner(data.data.land, data.data.new_banner, client)
+                apply_action(M.change_country_banner, data.data.land, data.data.new_banner, client)
+            else
+                plugin.on_data(data, ip, port, client)
 			end
+        elseif clients_data[client] and clients_data[client].state == "observer" and data.type == "pong" then
+            plugin.on_data(data, ip, port, client)
 		end
 	end)
 	if not ok then
@@ -716,47 +682,129 @@ local function on_client_connected(ip, port, client)
 	clients_data[client].ip = ip
 	clients_data[client].port = port
 	clients_data[client].state = "connected"
-	clients_game_data[client] = {}
+	clients_data[client].connect_time = os.time()
+    clients_data[client].command_time = socket.gettime()
+    clients_data[client].command_tokens = limits.command_burst
 end
 
 local function on_client_disconnected(ip, port, client)
-	if clients_data[client].state == "in_game" or clients_data[client].state == "observer" then
-		plugin.on_player_disconnected(client)
-		clients_data[client] = nil
-		update_players_list()
-		check_ready()
-	end
-	clients_data[client] = nil
-	clients_game_data[client] = nil
+    local peer = clients_data[client]
+    if not peer then return end
+    if peer.state == "in_game" or peer.state == "observer" then
+        plugin.on_player_disconnected(client)
+    end
+    clients_data[client] = nil
+    clients_ready[client] = nil
+    if peer.state == "in_game" or peer.state == "observer" then
+        update_players_list()
+        if server_state == "in_game" then check_ready() end
+    end
 end
 
 function M.init()
 end
 
 function M.final()
-	if tcp_server then
+    cancel_pending_turn()
+    local transport, previous_clients = tcp_server, clients_data
+    tcp_server = nil
+    clients_data, clients_ready = {}, {}
+    server_state = "starting"
+    timer_module.clear()
+    timer_instance = nil
+	if transport then
 		print("Stopping tcp server")
-		for k, v in pairs(clients_data) do
-			tcp_server.urgent_send(to_json({type = "server_closed"}),k)
-		end
-		tcp_server.stop()
+        -- Closing the room's host connection lets the relay notify every guest,
+        -- even if a large snapshot is still queued. Direct servers keep their
+        -- existing shutdown message.
+        if not transport.get_code then
+            for client in pairs(previous_clients) do
+                transport.urgent_send(to_json({type = "server_closed"}), client)
+            end
+        end
+		transport.stop()
 		server_is_off = true
 	end
 end
 
+function M.get_room_code()
+    return tcp_server and tcp_server.get_code and tcp_server.get_code()
+end
+
 local last_time = 0
 local cur_time = 0
+local PERF_REPORT_SECONDS = 10
+local perf = {
+	report_started = socket.gettime(), cpu_started = os.clock(), ticks = 0,
+	total = 0, total_max = 0, tcp = 0, tcp_max = 0,
+	timers = 0, timers_max = 0, plugins = 0, plugins_max = 0,
+	delta_max = 0,
+}
+
+local function perf_add(total_key, max_key, duration)
+	perf[total_key] = perf[total_key] + duration
+	if duration > perf[max_key] then perf[max_key] = duration end
+end
+
+local function perf_report(now)
+	if now - perf.report_started < PERF_REPORT_SECONDS or perf.ticks == 0 then return end
+	local ticks = perf.ticks
+	local interval = now - perf.report_started
+	local cpu_percent = interval > 0 and (os.clock() - perf.cpu_started) * 100 / interval or 0
+	log(string.format(
+		"[perf] game-loop interval_ms=%.0f cpu_pct=%.1f ticks=%d total_avg_ms=%.3f total_max_ms=%.3f tcp_avg_ms=%.3f tcp_max_ms=%.3f timers_avg_ms=%.3f timers_max_ms=%.3f plugins_avg_ms=%.3f plugins_max_ms=%.3f delta_max_ms=%.3f",
+		interval * 1000, cpu_percent, ticks,
+		perf.total * 1000 / ticks, perf.total_max * 1000,
+		perf.tcp * 1000 / ticks, perf.tcp_max * 1000,
+		perf.timers * 1000 / ticks, perf.timers_max * 1000,
+		perf.plugins * 1000 / ticks, perf.plugins_max * 1000,
+		perf.delta_max * 1000
+	))
+	perf = {
+		report_started = now, cpu_started = os.clock(), ticks = 0,
+		total = 0, total_max = 0, tcp = 0, tcp_max = 0,
+		timers = 0, timers_max = 0, plugins = 0, plugins_max = 0,
+		delta_max = 0,
+	}
+end
 
 function M.update()
 	if tcp_server then
+		local update_started = socket.gettime()
+		local stage_started = update_started
 		tcp_server.update()
+        if not tcp_server then return end
+        local expired = {}
+        for client, peer in pairs(clients_data) do
+            if peer.state == "connected" and os.time() - peer.connect_time > limits.registration_seconds then
+                expired[#expired + 1] = client
+            end
+        end
+        for _, client in ipairs(expired) do
+            kick(client, "Registration timeout")
+        end
 		if HOST_IS_PLAYER then
 			udp_server.broadcast()
 		end
+		perf_add("tcp", "tcp_max", socket.gettime() - stage_started)
 
 		cur_time = socket.gettime()
-		timer_module.update(cur_time - last_time)
+		-- First tick: seed last_time to now so the initial delta is ~0. Otherwise
+		-- last_time starts at 0 and the first delta is the whole Unix timestamp.
+		if last_time == 0 then last_time = cur_time end
+		local delta = cur_time - last_time
+		if delta > perf.delta_max then perf.delta_max = delta end
+		stage_started = socket.gettime()
+		timer_module.update(delta)
+		perf_add("timers", "timers_max", socket.gettime() - stage_started)
+		stage_started = socket.gettime()
+		plugin.update()
+		perf_add("plugins", "plugins_max", socket.gettime() - stage_started)
 		last_time = cur_time
+		perf.ticks = perf.ticks + 1
+		local update_finished = socket.gettime()
+		perf_add("total", "total_max", update_finished - update_started)
+		perf_report(update_finished)
 	end
 end
 
@@ -768,7 +816,8 @@ local function get_client(civ)
 	end
 end
 
-function M.start(console)
+function M.start(console, on_created, on_closed)
+    cancel_pending_turn()
 	server_state = "starting"
 	log("Start server. Console mode: ", console)
 	clients_data = {}
@@ -780,8 +829,14 @@ function M.start(console)
 		-- end
 		tcp_server.stop()
 	end
-	tcp_server = tcp_server_require.create(server_settings.server_info.data.server_port, on_data, on_client_connected, on_client_disconnected)
-	tcp_server.start()
+    tcp_server = tcp_server_require.create(server_settings.server_info.data.server_port,
+        on_data, on_client_connected, on_client_disconnected)
+    local started, start_error = tcp_server.start()
+    if started == false then
+        tcp_server.stop()
+        tcp_server = nil
+        return start_error
+    end
 	if console then
 		HOST_IS_PLAYER = false
 		HOST_CIVILIZATION = nil
@@ -808,6 +863,8 @@ function M.start(console)
 
 	timer_module.clear()
 	timer_instance = nil
+    last_time = socket.gettime()
+    host_is_ready, host_is_observer = false, false
 
 	local logger = require "scripts.utils.logger"
 	local log_config = require "core.server.server_data.log_config"
@@ -925,7 +982,7 @@ function M.start(console)
 		timer_instance = nil
 	end
 	timer_instance = timer_module.after(server_settings.time_to_turn, next_timer)
-	
+
 	if game_data.custom_map then
 	    prepare_map_files()
 	end
@@ -979,6 +1036,16 @@ function M.get_players_list()
 	return players_list
 end
 
+function M.get_commands_info()
+    local commands = plugin.commands_list()
+    table.sort(commands)
+    local commands_info = {}
+    for i, command in ipairs(commands) do
+        commands_info[i] = { text = command }
+    end
+    return commands_info
+end
+
 function M.in_game()
 	
 end
@@ -1007,7 +1074,7 @@ function M.add_chat_message(message_text, client)
 		return
 	end
 	if string.char(string.byte(message_text,1)) == "/" then
-		plugin.parse_command(message_text)
+        plugin.parse_command(message_text, client)
 	else
 		if plugin.valid_message(message_text, client) then
 			message_text = plugin.attribute_message(message_text, client)
@@ -1208,62 +1275,35 @@ function M.accept_offer(land, offer_id)
 	core.accept_offer(offer_id, accept_offer_callback)
 end
 
-function M.change_country(from, to, client)
-	-- Проверяем, что страна существует и свободна 
-	-- (т.е. ни один игрок её не занимает)
-	local client_data = clients_data[client]
-	
-	-- Проверяем, что клиент зарегистрирован и находится в игре
-	if not client_data or client_data.state ~= "in_game" then
-		return
-	end
-	
-	-- Проверяем, что отправитель запроса - тот же игрок, который отправляет запрос
-	if client_data.civilization ~= from then
-		return
-	end
-	
-	-- Проверяем, что целевая страна существует
-	if not game_data.lands[to] then
-		return
-	end
-	
-	-- Проверяем, что целевая страна не занята другим игроком
-	local is_occupied = false
-	for k, v in pairs(clients_data) do
-		if v.civilization == to then
-			is_occupied = true
-			break
-		end
-	end
-	
-	if HOST_IS_PLAYER and HOST_CIVILIZATION == to then
-		is_occupied = true
-	end
-	
-	if is_occupied then
-		-- Страна уже занята, отправляем сообщение об ошибке
-		M.chat("Невозможно сменить страну: " .. land_lang(to) .. " уже занята другим игроком.", true, client)
-		return
-	end
-	
-	-- Меняем страну игрока
-	client_data.civilization = to
-	
-	-- Отправляем сообщение в чат всем игрокам
-	M.chat(client_data.name .. " сменил страну на " .. land_lang(to) .. ".")
-	
-	-- Обновляем список игроков
-	update_players_list()
-	
-	-- Отправляем игроку сообщение о необходимости перезагрузить интерфейс
-	local t = {
-		type = "civilization_changed",
-		data = {
-			new_civilization = to
-		}
-	}
-	tcp_server.send(to_json(t), client)
+function M.create_vassal(land, province, name, color, client)
+    if client then
+        local peer = clients_data[client]
+        if not peer or peer.state ~= "in_game" or peer.civilization ~= land then return nil end
+    elseif not HOST_IS_PLAYER or land ~= HOST_CIVILIZATION then
+        return nil
+    end
+    local id = require("core.calc_functions").create_vassal(land, province, name, color)
+    if not id then
+        if client then
+            tcp_server.send(to_json({ type = "vassal_creation_failed", data = {} }), client)
+        end
+        return nil
+    end
+    -- Reuse the current per-player snapshot contract, including its hidden data rules.
+    -- The result follows the snapshot in the reliable stream; clients never roll defaults.
+    local result = { type = "vassal_created", data = { creator = land, land = id } }
+    for peer, data in pairs(clients_data) do
+        if data.state == "in_game" or data.state == "observer" then
+            if send_game_data(peer, false) then tcp_server.send(to_json(result), peer) end
+        end
+    end
+    update_players_list()
+    if HOST_IS_PLAYER then
+        msg.post("map:/map#map_collection", "vassal_created")
+        msg.post("game:/map_interface", "vassal_created", result.data)
+        msg.post("game:/civ_menu", "vassal_created")
+    end
+    return id
 end
 
 function M.change_country_name(land, name, client)

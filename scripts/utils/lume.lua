@@ -150,10 +150,14 @@ function lume.weightedchoice(t)
   end
   assert(sum ~= 0, "all weights are zero")
   local rnd = lume.random(sum)
+  local last_positive
   for k, v in pairs(t) do
+    if v > 0 then last_positive = k end
     if rnd < v then return k end
     rnd = rnd - v
   end
+  -- Floating-point rounding can leave a remainder after the last weight.
+  return last_positive
 end
 
 

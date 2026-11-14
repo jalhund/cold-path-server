@@ -15,26 +15,28 @@ M.discontent_independence = 40
 local function select_target_province(list)
     local t = {}
     local max_army = 0
-    for k, v in pairs(list) do
-        local damage_bonus = 1/army_functions.calc_provincial_defense(v)
-        t[v] = army_functions.get_army(v) / damage_bonus + 1
-        if t[v] > max_army then
-            max_army = t[v]
+    for _, province in ipairs(list) do
+        if not t[province] then
+            local strength = math.max(0, army_functions.get_army(province))
+                * army_functions.calc_provincial_defense(province)
+            -- Non-finite strength would turn the reversed weight into NaN.
+            if strength >= 0 and strength < math.huge then
+                t[province] = strength + 1
+                max_army = math.max(max_army, t[province])
+            end
         end
     end
-    -- reverse
-    for k, v in pairs(list) do
-        t[v] = max_army - t[v] + 1
-
-        -- Quick fix. In fact, we need to find a place where the army goes into negative value, but this is difficult. TODO
-        if t[v] < 0 then
-            t[v] = 0
-        end
+    if not next(t) then
+        return nil
+    end
+    -- Reverse each distinct province once; pathfinding can repeat candidates.
+    for province, strength in pairs(t) do
+        t[province] = math.max(1, max_army - strength + 1)
     end
     return lume.weightedchoice(t)
 end
 
-function M.move_army(land)
+function M.move_army(land, considered)
     local t = {}
     for k, v in pairs(game_data.lands[land].enemies) do
         t[v] = ai_utils.available_for_attack(land, v)
@@ -46,7 +48,7 @@ function M.move_army(land)
             for k, v in pairs(game_data.provinces) do
                 local a = army_functions.get_army(k, land)
 
-                if a > 0 then
+                if a > 0 and not (considered and considered[k]) then
                     local path = get_path_to_specific_enemy_province(k, land, val, select_target_province)
                     if path and path[#path - 1] then
                         local amount = math.floor(a * lume.random(ai_data.min_move_army_percent, ai_data.max_move_army_percent))

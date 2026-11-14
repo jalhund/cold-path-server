@@ -40,8 +40,10 @@ function M.on_player_registered(client)
 end
 
 function M.on_player_disconnected(client)
-	last_sync[client].timer_id:remove()
-	last_sync[client] = nil
+    if last_sync[client] then
+        last_sync[client].timer_id:remove()
+        last_sync[client] = nil
+    end
 end
 
 function M.on_data(data, ip, port, client)

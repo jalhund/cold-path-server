@@ -191,6 +191,43 @@ function M.balance_army(land, need_army_value, difficulty_data)
 	end
 end
 
+function M.retreat_or_defend(land)
+    local incoming = {}
+    for _, order in ipairs(game_data.queue) do
+        if order[2] == "move" and order[5] > 0 and relations.check_war(land, order[1]) then
+            incoming[order[4]] = (incoming[order[4]] or 0) + order[5]
+        end
+    end
+
+    local considered = {}
+    local previous_turns = game_data.lands[land].consecutive_retreat_turns or 0
+    local retreated = false
+    for province, attack in pairs(incoming) do
+        local data = game_data.provinces[province]
+        if data.o == land and not data.water then
+            local army = army_functions.get_army(province, land)
+            if army > 0 then
+                -- Both holding and retreating exclude this garrison from ordinary movement.
+                considered[province] = true
+                if previous_turns < 2 and attack > army then
+                    for _, neighbour in ipairs(get_adjacency(province)) do
+                        local destination = game_data.provinces[neighbour]
+                        if destination.o == land and not destination.water and not incoming[neighbour]
+                                and relations.possible_move(land, province, neighbour) then
+                            core.move(land, province, neighbour, army)
+                            retreated = true
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- Every garrison uses the country's value before this turn; count orders only once.
+    game_data.lands[land].consecutive_retreat_turns = retreated and previous_turns + 1 or 0
+    return considered
+end
+
 function M.return_army(land)
 	if no_enemies(land) then
 		for k, v in pairs(game_data.provinces) do

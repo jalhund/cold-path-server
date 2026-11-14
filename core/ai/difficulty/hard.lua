@@ -16,7 +16,7 @@ local function select_target_province(list)
     return lume.randomchoice(list)
 end
 
-function M.move_army(land)
+function M.move_army(land, considered)
     local t = {}
     for k, v in pairs(game_data.lands[land].enemies) do
         t[v] = ai_utils.available_for_attack(land, v)
@@ -28,7 +28,7 @@ function M.move_army(land)
             for k, v in pairs(game_data.provinces) do
                 local a = army_functions.get_army(k, land)
 
-                if a > 0 then
+                if a > 0 and not (considered and considered[k]) then
                     local path = get_path_to_specific_enemy_province(k, land, val, select_target_province)
                     if path and path[#path - 1] then
                         local amount = math.floor(a * lume.random(ai_data.min_move_army_percent, ai_data.max_move_army_percent))

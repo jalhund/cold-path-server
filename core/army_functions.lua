@@ -315,7 +315,7 @@ function M.nuclear(land, to, from)
 		table.insert(game_data.current_explosions, {"nuclear_weapon_fail", to, from})
 		return
 	end
-	
+
 	game_data.provinces[to].a = {}
 	game_data.lands[game_data.provinces[to].o].last_attacked = land
 	game_data.provinces[to].o = "Undeveloped_land"

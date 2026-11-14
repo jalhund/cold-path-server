@@ -172,12 +172,15 @@ function M.scatter_damage(from, to, amount, land, damage_bonus)
         end
     end
 
-    local total_army = get_land_army_in_provinces(defending_land)
+    local total_army = math.max(0, get_land_army_in_provinces(defending_land))
     --print("Total army: ", total_army)
 
     local distribution = {}
-    for k, v in pairs(provinces_army) do
-        distribution[k] = v/total_army
+    -- Older battles could leave negative armies whose sum cancels the defenders.
+    if total_army > 0 then
+        for k, v in pairs(provinces_army) do
+            distribution[k] = math.max(0, v)/total_army
+        end
     end
 
     local damage_to_all_provinces = math.floor(amount * game_values.ideology.communism_damage_to_all_provinces)
@@ -194,7 +197,7 @@ function M.scatter_damage(from, to, amount, land, damage_bonus)
     for k, v in pairs(distribution) do
         local cur_damage = math.floor(v * damage_to_all_provinces)
         for key, val in pairs(game_data.provinces[k].a) do
-            army_functions.set_army(k, math.floor(val - cur_damage * damage_bonus), key)
+            army_functions.set_army(k, math.max(0, math.floor(val - cur_damage * damage_bonus)), key)
         end
         -- 	vilnius	20.571428571429	72	20.285714285714	1.0140845070423
         --print("Damage province for: ", k, cur_damage, cur_damage * damage_bonus, damage_to_all_provinces, v)
@@ -206,7 +209,7 @@ function M.scatter_damage(from, to, amount, land, damage_bonus)
             damage = v/damage_bonus
         end
         damage_to_main_province = math.floor(damage_to_main_province - damage)
-        army_functions.set_army(to, math.floor(v - damage * damage_bonus), k)
+        army_functions.set_army(to, math.max(0, math.floor(v - damage * damage_bonus)), k)
     end
 
     return damage_to_main_province

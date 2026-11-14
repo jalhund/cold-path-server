@@ -159,6 +159,89 @@ local function get_min_technology_lvl(land)
 	return min_lvl
 end
 
+local function initialize_new_land(land, id, data)
+    local t = {
+        lands = { [id] = data },
+        provinces = {},
+        technology_lvl = get_min_technology_lvl(land)
+    }
+    -- Use the revolt defaults on an isolated country, never on the current world.
+    require("scripts.validate_scenario").validate(t, true)
+    local country = deepcopy(t.lands[id])
+    country.money = math.floor(lume.random(1000, 15000))
+    return country
+end
+
+function M.can_create_vassal(land)
+    local country = game_data.lands[land]
+    return country ~= nil and not country.defeated and land ~= "Undeveloped_land"
+        and country.ideology == "military_junta" and not country.vassal
+end
+
+function M.can_select_vassal_province(land, province)
+    local data = game_data.provinces[province]
+    if not M.can_create_vassal(land) or not data or data.water or data.o ~= land then
+        return false
+    end
+    for _, country in pairs(game_data.lands) do
+        if country.capital == province then return false end
+    end
+    return true
+end
+
+function M.validate_vassal_details(name, color)
+    if type(name) ~= "string" then return nil end
+    name = name:match("^%s*(.-)%s*$")
+    if name == "" or #name > 256 or name:find("%c") or validate_text(name) then return nil end
+    if type(color) ~= "table" or #color ~= 3 then return nil end
+    for key in pairs(color) do
+        if key ~= 1 and key ~= 2 and key ~= 3 then return nil end
+    end
+    for i = 1, 3 do
+        local value = color[i]
+        if type(value) ~= "number" or value ~= value or value < 0 or value > 255
+            or value ~= math.floor(value) then return nil end
+    end
+    return name
+end
+
+function M.validate_vassal_creation(land, province, name, color)
+    -- Repeat the selection checks at execution; a draft does not reserve land.
+    if not M.can_select_vassal_province(land, province) then return nil end
+    return M.validate_vassal_details(name, color)
+end
+
+function M.create_vassal(land, province, name, color)
+    name = M.validate_vassal_creation(land, province, name, color)
+    if not name then return nil end
+
+    local n, id = 0
+    repeat
+        id = land .. "_" .. n
+        n = n + 1
+    until not game_data.lands[id]
+
+    local country = initialize_new_land(land, id, {
+        name = name, color = deepcopy(color), capital = province
+    })
+    country.ideology = game_data.lands[land].ideology
+    game_data.lands[id] = country
+    game_data.provinces[province].o = id
+    country.population = game_data.provinces[province].p
+    country.num_of_provinces = 1
+    -- Keep armies, queued orders and paid recruitment on the province untouched.
+    local owner = game_data.lands[land]
+    owner.population, owner.num_of_provinces = 0, 0
+    for _, data in pairs(game_data.provinces) do
+        if not data.water and data.o == land then
+            owner.population = owner.population + data.p
+            owner.num_of_provinces = owner.num_of_provinces + 1
+        end
+    end
+    relations.register_vassal(land, id)
+    return id
+end
+
 local function generate_new_land(land)
 	print("NEW LAND: ", land)
 
@@ -167,8 +250,6 @@ local function generate_new_land(land)
 	--
 	local t = {
 		lands = {},
-		provinces = {},
-		technology_lvl = get_min_technology_lvl(land)
 	}
 
 	local provinces
@@ -250,15 +331,17 @@ local function generate_new_land(land)
 		number_of_provinces_in_revolt = 1
 	end
 
-	for i = 1, number_of_provinces_in_revolt do
-		local p = lume.weightedchoice(available_provinces)
-		table.insert(provinces, p)
-		available_provinces[p] = nil
-	end
+    number_of_provinces_in_revolt = math.min(number_of_provinces_in_revolt,
+        count_elements_in_table(available_provinces))
+    for i = 1, number_of_provinces_in_revolt do
+        local p = lume.weightedchoice(available_provinces)
+        table.insert(provinces, p)
+        available_provinces[p] = nil
+    end
 
 	if not new_land then
 		-- Don't create a new country if there are too many
-		if count_elements_in_table(game_data.lands) >= 60 then
+		if count_elements_in_table(game_data.lands) >= 70 then
 			return
 		end
 		local n = 0
@@ -288,20 +371,15 @@ local function generate_new_land(land)
 		}
 	end
 
-	local validate_scenario = require "scripts.validate_scenario"
-
 	pprint("t:", t)
 
-	validate_scenario.validate(t, true) -- true is is_new_land parameter
-
-	game_data.lands[new_land] = deepcopy(t.lands[new_land])
+	game_data.lands[new_land] = initialize_new_land(land, new_land, t.lands[new_land])
 	for k, v in pairs(provinces) do
 		game_data.provinces[v].o = new_land
 		game_data.provinces[v].a[new_land] = game_data.provinces[v].a[land] or 0
 		game_data.provinces[v].a[land] = nil
 	end
 	pprint("land:", game_data.lands[new_land])
-	game_data.lands[new_land].money = math.floor(lume.random(1000, 15000))
 
 	-- pprint("New land provinces:", land, provinces)
 

@@ -7,6 +7,14 @@ local VERSION = 1
 local PACKAGE_KIND = "cold_path_map"
 local package_cache = {}
 
+function M.get_file_display_name(path)
+    if type(path) ~= "string" then return nil end
+    local file_name = path:gsub("\\", "/"):match("([^/]+)$")
+    if not file_name then return nil end
+    local name = file_name:gsub("%.[mM][aA][pP]$", "")
+    return name:find("%S") and name or nil
+end
+
 local function normalize_path(path)
 	if not path then
 		return nil
@@ -87,8 +95,12 @@ local function write_file(path, data)
 		return nil, "Error write file: " .. tostring(path)
 	end
 
-	file:write(data)
-	file:close()
+    local written, write_err = file:write(data)
+    local closed, close_err = file:close()
+    if not written or not closed then
+        return nil, write_err or close_err or "Cannot write map package"
+    end
+    package_cache[normalize_path(path)] = nil
 	return true
 end
 
@@ -108,6 +120,30 @@ local function index_sections(manifest)
 	end
 	manifest.sections_by_id = sections_by_id
 	return manifest
+end
+
+local function validate_sections(manifest, payload_size)
+    if type(manifest.sections) ~= "table" or #manifest.sections == 0 then
+        return nil, "Map package sections are missing"
+    end
+    local seen = {}
+    for _, section in ipairs(manifest.sections) do
+        if type(section) ~= "table" or type(section.id) ~= "string" or section.id == "" then
+            return nil, "Invalid map package section id"
+        end
+        if seen[section.id] then
+            return nil, "Duplicate map package section: " .. section.id
+        end
+        if type(section.offset) ~= "number" or section.offset < 0 or section.offset ~= math.floor(section.offset)
+            or type(section.size) ~= "number" or section.size < 0 or section.size ~= math.floor(section.size) then
+            return nil, "Invalid map package section bounds: " .. section.id
+        end
+        if section.offset + section.size > payload_size then
+            return nil, "Map package section exceeds payload: " .. section.id
+        end
+        seen[section.id] = true
+    end
+    return true
 end
 
 function M.is_package_path(path)
@@ -155,6 +191,10 @@ function M.read_package_bytes(data)
 		return nil, "Map package version mismatch"
 	end
 
+    local sections_ok, sections_err = validate_sections(manifest, #data - offset + 1)
+    if not sections_ok then
+        return nil, sections_err
+    end
 	manifest = index_sections(manifest)
 
 	return {
@@ -242,6 +282,120 @@ function M.read_json_section(path, section_id)
 	return data
 end
 
+local function finite_number(value)
+    return type(value) == "number" and value == value and math.abs(value) < math.huge
+end
+
+local function positive_integer(value)
+    return finite_number(value) and value >= 1 and value == math.floor(value)
+end
+
+local function pair(value)
+    return type(value) == "table" and #value == 2
+        and finite_number(value[1]) and finite_number(value[2])
+end
+
+local function validate_geometry(package_data, info, offsets, maximum)
+    local count = info.num_of_provinces
+    if not positive_integer(count) or not pair(info.size) or info.size[1] <= 0 or info.size[2] <= 0
+        or type(info.provinces) ~= "table" or #info.provinces ~= count or #offsets ~= count then
+        return false
+    end
+    local size = 0
+    for i = 1, count do
+        local province = info.provinces[i]
+        if type(province) ~= "table" or not pair(province.position) or not pair(province.size)
+            or not positive_integer(province.size[1]) or not positive_integer(province.size[2])
+            or province.size[1] > 4096 or province.size[2] > 4096 or not pair(offsets[i]) then
+            return false
+        end
+        local pixels = province.size[1] * province.size[2]
+        if province.generated_size ~= pixels or province.blurred_size ~= pixels then return false end
+        size = size + pixels * 2
+        if maximum and size > maximum then return false end
+    end
+    -- Every offset is later indexed as a coordinate pair, including extra keys.
+    for id, offset in pairs(offsets) do
+        if not positive_integer(id) or id > count or not pair(offset) then return false end
+    end
+    local blob = M.read_section(package_data, "province_data")
+    if info.province_data_uncompressed_size ~= nil and info.province_data_uncompressed_size ~= size then
+        return false
+    end
+    if info.province_data_compression == "zlib" then
+        if info.province_data_uncompressed_size ~= size
+            or (info.province_data_compressed_size ~= nil and info.province_data_compressed_size ~= #blob) then
+            return false
+        end
+        -- Network admission validates the compressed geometry before publishing a world.
+        -- The native decoder enforces this expected size while expanding, not afterwards.
+        if maximum then
+            if not drawpixels or not drawpixels.inflate then return false end
+            local ok, bytes = pcall(drawpixels.inflate, blob, size)
+            if not ok or type(bytes) ~= "string" or #bytes ~= size then return false end
+        end
+    elseif info.province_data_compression ~= nil and info.province_data_compression ~= ""
+        or #blob ~= size then
+        return false
+    end
+    local adjacency = M.read_section(package_data, "adjacency")
+    local seen = {}
+    for line in adjacency:gmatch("[^\n]+") do
+        local first = true
+        for token in line:gmatch("%S+") do
+            local id = tonumber(token)
+            if not positive_integer(id) or id > count then return false end
+            if first then
+                if seen[id] then return false end
+                seen[id], first = true, false
+            end
+        end
+    end
+    for i = 1, count do if not seen[i] then return false end end
+    return true
+end
+
+function M.validate_custom_map(package_data, maximum_geometry_bytes)
+    local required = { "map_info", "offsets", "adjacency", "generated_scenario", "province_data" }
+    for _, section_id in ipairs(required) do
+        local bytes, _, err = M.read_section(package_data, section_id)
+        if not bytes or #bytes == 0 then
+            return nil, err or ("Empty map package section: " .. section_id)
+        end
+    end
+    local info_bytes = M.read_section(package_data, "map_info")
+    local scenario_bytes = M.read_section(package_data, "generated_scenario")
+    local offsets_bytes = M.read_section(package_data, "offsets")
+    local info_ok, info = pcall(json.decode, info_bytes)
+    local scenario_ok, scenario = pcall(json.decode, scenario_bytes)
+    local offsets_ok, offsets = pcall(json.decode, offsets_bytes)
+    if not info_ok or type(info) ~= "table" or type(info.id) ~= "string" or info.id == "" then
+        return nil, "Invalid map_info section"
+    end
+    if not offsets_ok or type(offsets) ~= "table" then
+        return nil, "Invalid offsets section"
+    end
+    if not validate_geometry(package_data, info, offsets, maximum_geometry_bytes) then
+        return nil, "Invalid map geometry or adjacency"
+    end
+    if not scenario_ok or type(scenario) ~= "table" or type(scenario.id) ~= "string" or scenario.id == ""
+        or type(scenario.lands) ~= "table" or type(scenario.provinces) ~= "table" then
+        return nil, "Invalid generated_scenario section"
+    end
+    if scenario.map ~= info.id or (package_data.manifest.map_id and package_data.manifest.map_id ~= info.id) then
+        return nil, "Map package id does not match scenario or map_info"
+    end
+    local map_name = package_data.manifest.map_name
+    if map_name ~= nil and (type(map_name) ~= "string" or map_name == "") then
+        return nil, "Invalid map package name"
+    end
+    if map_name and ((info.map_name and info.map_name ~= map_name)
+        or (scenario.map_name and scenario.map_name ~= map_name)) then
+        return nil, "Map package name does not match map_info or scenario"
+    end
+    return info
+end
+
 function M.file_exists(path, mode)
 	local file = safe_open_file(path, mode or "rb")
 	if not file then
@@ -278,24 +432,20 @@ function M.ensure_directory(path)
 	return nil, err or ("Error create directory: " .. tostring(normalized))
 end
 
-function M.find_map_package_path(root_path)
+local function scan_map_package_files(root_path)
 	local root = ensure_trailing_slash(root_path or "")
 	local scan_root = root ~= "" and strip_trailing_slash(root) or "."
 	local files = {}
 
 	local attributes = lfs.attributes(scan_root)
 	if not attributes or attributes.mode ~= "directory" then
-		return nil
+		return root, files
 	end
 
 	for entry in lfs.dir(scan_root) do
-		if entry ~= "." and entry ~= ".." and entry:match("%.map$") then
+		if entry ~= "." and entry ~= ".." and entry:lower():match("%.map$") then
 			files[#files + 1] = entry
 		end
-	end
-
-	if #files == 0 then
-		return nil
 	end
 
 	table.sort(files, function(a, b)
@@ -310,7 +460,24 @@ function M.find_map_package_path(root_path)
 		return a_name < b_name
 	end)
 
+	return root, files
+end
+
+function M.find_map_package_path(root_path)
+	local root, files = scan_map_package_files(root_path)
+	if #files == 0 then
+		return nil
+	end
 	return root .. files[1]
+end
+
+function M.find_all_map_package_paths(root_path)
+	local root, files = scan_map_package_files(root_path)
+	local paths = {}
+	for _, entry in ipairs(files) do
+		paths[#paths + 1] = root .. entry
+	end
+	return paths
 end
 
 function M.write_package_bytes(path, bytes)

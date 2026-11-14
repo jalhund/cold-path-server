@@ -393,7 +393,8 @@ local function calc_army(land)
 		-- Use optimized weapon system for coordinated attacks
 		weapons_optimizer.execute_weapons_strategy(land)
 	end
-	difficulty.move_army(land)
+    local considered = ai_utils.retreat_or_defend(land)
+    difficulty.move_army(land, considered)
 	ai_utils.return_army(land)
 	-- print("after:")
 	-- check_bad_army()

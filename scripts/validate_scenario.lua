@@ -444,6 +444,17 @@ local causes_of_warming = {
     "greenhouse",
 }
 
+function M.normalize_water_provinces(t)
+    for _, province in pairs(t.provinces) do
+        if province.water then
+            province.o = nil
+            province.a = province.a or {}
+            province.b = province.b or {}
+        end
+    end
+    return t
+end
+
 function M.validate(t, is_new_land)
     if not is_new_land and t.is_editor then
         return
@@ -456,6 +467,8 @@ function M.validate(t, is_new_land)
             }
         end
     end
+
+    M.normalize_water_provinces(t)
 
     if t.id == "consequences" then
         t.cause_of_warming = lume.randomchoice(causes_of_warming)
@@ -559,6 +572,7 @@ function M.validate(t, is_new_land)
         v.changed_ideology = -50
         v.declared_war = nil
         v.war_weariness = 0
+        v.consecutive_retreat_turns = 0
         v.army = 0
         v.population = 0
         v.num_of_provinces = 0
@@ -683,18 +697,10 @@ function M.validate(t, is_new_land)
     -- a - army, o - owner, l_a - recruited_army, b - buildings, p - population, t_o = true owner, s - stability
     for k, v in pairs(t.provinces) do
         v.a = {}
+        v.b = v.b or {}
         if not v.water then
             v.a[v.o] = 0 --math.floor(lume.random(10, 200))
             v.l_a = 0
-            if not v.b then
-                v.b = {
-                    -- megarefrigerator = 1
-                    -- machine_a = 1,
-                    -- machine_b = 1,
-                    -- machine_c = 1
-                    -- mine = lvl
-                }
-            end
             -- v.t_o = v.o
             if v.o == "Undeveloped_land" then
                 v.p = 0

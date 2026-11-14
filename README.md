@@ -27,6 +27,41 @@ Detailed guide versions:
 * remove save_system
 * remove udp modules
 
+## Current client compatibility
+
+This source tree follows Cold Path 22.x (`SERVER_VERSION = 22`). Clients from
+21.x cannot join it. Keep a separate 21.x server if those clients still need
+access; changing the version check alone does not provide protocol compatibility.
+
+The console keeps its own `environment.lua`, native LuaSocket transport,
+LuaJIT FFI hashing, localization fallbacks, plugin update loop and performance
+logging. Server name, listening port, turn duration, scenario selection and
+administration data are deployment settings, not copies of the game defaults.
+
+Run from the server directory with LuaJIT, LuaSocket (`socket`) and LuaSec
+(`ssl`) available:
+
+```sh
+luajit start.lua --server-port 5555 --map europe --scenario millenium
+```
+
+Existing `admins.dat`, `banned.dat`, `banned_ip.dat`, `db/` and custom maps belong
+to the deployment and must be retained when updating source files.
+
+## Local checks
+
+```sh
+python tests/standalone_test.py
+```
+
+Requires Python with `lupa.luajit21`. Checks Lua syntax, the console startup,
+scenario selection, 22.x admission and 21.x rejection, world transfer, vassal
+creation, rejection of a forged command, a real gameplay turn and reconnection
+after restarting the server. LuaSocket calls use real loopback Python sockets;
+plugin discovery substitutes the Linux `find` output. Runtime files and the
+administration database are created in a temporary directory. A deployment with
+native LuaSocket/LuaSec still needs its own smoke check.
+
 
 ## Why doesn't this repository have a clear commit history?
 

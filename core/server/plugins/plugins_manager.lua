@@ -212,6 +212,14 @@ function M.on_data(data, ip, port, client)
 	end
 end
 
+function M.update()
+	for k, v in pairs(plugins_list) do
+		if plugins_list[k].data.update then
+			plugins_list[k].data.update()
+		end
+	end
+end
+
 function M.before_next()
 	for k, v in pairs(plugins_list) do
 		if plugins_list[k].data.before_next then
